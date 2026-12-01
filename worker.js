@@ -765,7 +765,7 @@ export default {
   if(req.method==="OPTIONS") return new Response(null,{status:204,headers:{"access-control-allow-origin":url.origin,"access-control-allow-methods":"GET,POST,PATCH,PUT,DELETE,OPTIONS","access-control-allow-headers":"content-type","access-control-allow-credentials":"true"}});
   try {
    if(url.pathname==="/auth/google") {
-    if(!env.GOOGLE_CLIENT_ID||!env.GOOGLE_REDIRECT_URI||!env.SESSION_SECRET) return Response.redirect(url.origin+"/?login=failed",302);
+    if(!env.GOOGLE_CLIENT_ID||!env.GOOGLE_CLIENT_SECRET||!env.GOOGLE_REDIRECT_URI||!env.SESSION_SECRET) return Response.redirect(url.origin+"/?login=failed",302);
     const state=b64u(crypto.getRandomValues(new Uint8Array(24)));
     const u=new URL("https://accounts.google.com/o/oauth2/v2/auth");
     u.searchParams.set("client_id",env.GOOGLE_CLIENT_ID);u.searchParams.set("redirect_uri",env.GOOGLE_REDIRECT_URI);
