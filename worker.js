@@ -1,4 +1,5 @@
 import { PAGE } from "./page.js";
+import { connect } from "cloudflare:sockets";
 
 const COOKIE = "ormor_session";
 const ORDER_STATUSES = ["pending_payment","awaiting_review","payment_failed","paid","processing","waiting_info","completed","cancelled","refunded"];
@@ -118,23 +119,96 @@ async function updateRecord(env,kind,rid,patch) {
     .bind(JSON.stringify(data),status,sortOrder,now(),rid,kind).run();
   return await readRecord(env,kind,rid);
 }
-async function sendMail(env,to,subject,bodyHtml,recordId=null,template="system") {
-  if(!env.GMAIL_REFRESH_TOKEN || !env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET || !env.GMAIL_SENDER) {
-    await env.DB.prepare("INSERT INTO email_logs(id,recipient,subject,template,status,message,record_id,created_at) VALUES(?,?,?,?,?,?,?,?)")
-      .bind(id(),to,subject,template,"not_configured","ยังไม่ได้ตั้งค่าการส่งอีเมล",recordId,now()).run();
-    return false;
+function base64Utf8(value) { return btoa(unescape(encodeURIComponent(String(value??""))); }
+function wrapBase64(value,width=76) { return String(value).match(new RegExp(".{1,"+width+"}","g"))?.join("\r\n")||""; }
+async function sendGmailSmtp(env,to,subject,bodyHtml) {
+  const sender=String(env.GMAIL_SENDER||"").trim();
+  const password=String(env.GMAIL_APP_PASSWORD||"").replace(/\s+/g,"");
+  const recipient=String(to||"").trim();
+  if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(sender) || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(recipient) || !password) throw new Error("mail");
+  const socket=connect({hostname:"smtp.gmail.com",port:465},{secureTransport:"on"});
+  const reader=socket.readable.getReader();
+  const writer=socket.writable.getWriter();
+  let buffer="";
+  async function response() {
+    const lines=[];
+    while(true) {
+      const split=buffer.indexOf("\r\n");
+      if(split>=0) {
+        const line=buffer.slice(0,split);
+        buffer=buffer.slice(split+2);
+        lines.push(line);
+        if(/^\d{3} /.test(line)) return lines.join("\n");
+      } else {
+        const chunk=await reader.read();
+        if(chunk.done) throw new Error("mail");
+        buffer+=dec.decode(chunk.value,{stream:true});
+      }
+    }
+  }
+  async function command(value,expected) {
+    await writer.write(enc.encode(value+"\r\n"));
+    const reply=await response();
+    if(!reply.startsWith(expected)) throw new Error("mail");
+    return reply;
   }
   try {
-    const tokenRes=await fetch("https://oauth2.googleapis.com/token",{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams({client_id:env.GOOGLE_CLIENT_ID,client_secret:env.GOOGLE_CLIENT_SECRET,refresh_token:env.GMAIL_REFRESH_TOKEN,grant_type:"refresh_token"})});
-    const token=await tokenRes.json();
-    if(!token.access_token) throw new Error("mail");
-    const mime=["To: "+to,"From: ormorstore <"+env.GMAIL_SENDER+">","Subject: =?UTF-8?B?"+btoa(unescape(encodeURIComponent(subject)))+"?=","MIME-Version: 1.0","Content-Type: text/html; charset=UTF-8","","<!doctype html><html><body style=\"font-family:Arial,sans-serif;color:#334155;line-height:1.7\">"+bodyHtml+"</body></html>"].join("\r\n");
-    const raw=btoa(unescape(encodeURIComponent(mime))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
-    const sent=await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send",{method:"POST",headers:{Authorization:"Bearer "+token.access_token,"content-type":"application/json"},body:JSON.stringify({raw})});
-    if(!sent.ok) throw new Error("mail");
-    await env.DB.prepare("INSERT INTO email_logs(id,recipient,subject,template,status,message,record_id,created_at) VALUES(?,?,?,?,?,?,?,?)")
-      .bind(id(),to,subject,template,"sent","ส่งอีเมลแล้ว",recordId,now()).run();
+    const greeting=await response();
+    if(!greeting.startsWith("220")) throw new Error("mail");
+    await command("EHLO ormorstore","250");
+    await command("AUTH LOGIN","334");
+    await command(btoa(sender),"334");
+    await command(btoa(password),"235");
+    await command("MAIL FROM:<"+sender+">","250");
+    const rcpt=await command("RCPT TO:<"+recipient+">","250");
+    if(!rcpt.startsWith("250")&&!rcpt.startsWith("251")) throw new Error("mail");
+    await command("DATA","354");
+    const safeSubject=String(subject||"ormorstore").replace(/[\r\n]/g," ").slice(0,180);
+    const html=String(bodyHtml||"");
+    const mime=[
+      "From: ormorstore <"+sender+">",
+      "To: <"+recipient+">",
+      "Subject: =?UTF-8?B?"+base64Utf8(safeSubject)+"?=",
+      "MIME-Version: 1.0",
+      "Content-Type: text/html; charset=UTF-8",
+      "Content-Transfer-Encoding: base64",
+      "",
+      wrapBase64(base64Utf8(html))
+    ].join("\r\n").split("\r\n").map(line=>line.startsWith(".")?"."+line:line).join("\r\n");
+    await writer.write(enc.encode(mime+"\r\n.\r\n"));
+    const sent=await response();
+    if(!sent.startsWith("250")) throw new Error("mail");
+    await writer.write(enc.encode("QUIT\r\n"));
+    try { await response(); } catch {}
     return true;
+  } finally {
+    try { await writer.close(); } catch {}
+    try { await reader.cancel(); } catch {}
+    try { await socket.close(); } catch {}
+  }
+}
+async function sendMail(env,to,subject,bodyHtml,recordId=null,template="system") {
+  try {
+    let sent=false;
+    if(env.GMAIL_APP_PASSWORD && env.GMAIL_SENDER) {
+      sent=await sendGmailSmtp(env,to,subject,bodyHtml);
+    } else if(env.GMAIL_REFRESH_TOKEN && env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET && env.GMAIL_SENDER) {
+      const tokenRes=await fetch("https://oauth2.googleapis.com/token",{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams({client_id:env.GOOGLE_CLIENT_ID,client_secret:env.GOOGLE_CLIENT_SECRET,refresh_token:env.GMAIL_REFRESH_TOKEN,grant_type:"refresh_token"})});
+      const token=await tokenRes.json();
+      if(!token.access_token) throw new Error("mail");
+      const mime=["To: "+to,"From: ormorstore <"+env.GMAIL_SENDER+">","Subject: =?UTF-8?B?"+base64Utf8(subject)+"?=","MIME-Version: 1.0","Content-Type: text/html; charset=UTF-8","","<!doctype html><html><body style=\"font-family:Arial,sans-serif;color:#334155;line-height:1.7\">"+bodyHtml+"</body></html>"].join("\r\n");
+      const raw=btoa(unescape(encodeURIComponent(mime))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+      const response=await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send",{method:"POST",headers:{Authorization:"Bearer "+token.access_token,"content-type":"application/json"},body:JSON.stringify({raw})});
+      if(!response.ok) throw new Error("mail");
+      sent=true;
+    } else {
+      await env.DB.prepare("INSERT INTO email_logs(id,recipient,subject,template,status,message,record_id,created_at) VALUES(?,?,?,?,?,?,?,?)")
+        .bind(id(),to,subject,template,"not_configured","ยังไม่ได้ตั้งค่าการส่งอีเมล",recordId,now()).run();
+      return false;
+    }
+    await env.DB.prepare("INSERT INTO email_logs(id,recipient,subject,template,status,message,record_id,created_at) VALUES(?,?,?,?,?,?,?,?)")
+      .bind(id(),to,subject,template,sent?"sent":"failed",sent?"ส่งอีเมลแล้ว":"ส่งอีเมลไม่สำเร็จ",recordId,now()).run();
+    return sent;
   } catch(e) {
     console.error("mail delivery failed",e);
     await env.DB.prepare("INSERT INTO email_logs(id,recipient,subject,template,status,message,record_id,created_at) VALUES(?,?,?,?,?,?,?,?)")
