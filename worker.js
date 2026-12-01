@@ -224,6 +224,12 @@ async function orderEmail(env,user,order,status) {
 }
 function escapeHtml(s) { return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 function parseOrder(order) { return {...order,data:parse(order.data,{})}; }
+function publicOrderView(order) {
+ const data=typeof order.data==="string"?parse(order.data,{}):{...(order.data||{})};
+ delete data.totalCost;
+ data.items=(data.items||[]).map(item=>{const copy={...item};delete copy.unitCost;delete copy.costSubtotal;return copy;});
+ return {...order,data};
+}
 async function getOwnerOrder(env,user,oid) {
   const row=await env.DB.prepare("SELECT id,kind,owner_id,status,sort_order,data,created_at,updated_at FROM records WHERE id=? AND kind='order'").bind(oid).first();
   if(!row) return null;
@@ -290,13 +296,15 @@ async function fileAccess(env,user,file) {
 async function handleApi(req,url,env,user) {
   const path=url.pathname;
   if(path==="/api/bootstrap" && req.method==="GET") {
-    const products=(await listRecords(env,"product",300)).filter(x=>x.status==="active" && x.data.visible!==false);
+    const products=(await listRecords(env,"product",300)).filter(x=>x.status==="active" && x.data.visible!==false).map(x=>{const copy={...x,data:{...x.data}};delete copy.data.cost;return copy;});
+    const coupons=(await listRecords(env,"coupon",300)).filter(x=>x.status==="active" && (!x.data.startsAt || new Date(x.data.startsAt)<=new Date()) && (!x.data.expiresAt || new Date(x.data.expiresAt)>new Date())).map(x=>({id:x.id,code:x.data.code,type:x.data.type,value:x.data.value,minSpend:x.data.minSpend,expiresAt:x.data.expiresAt,description:x.data.description}));
+    const faqs=(await listRecords(env,"faq",200)).filter(x=>x.status==="active");
     const anns=(await listRecords(env,"announcement",100)).filter(x=>x.status==="published");
     const sorted=anns.sort((a,b)=>(Number(!!b.data.isImportant)-Number(!!a.data.isImportant))||Number(a.data.homePosition||99)-Number(b.data.homePosition||99));
     const store=await setting(env,"store",{name:"ormorstore"});
     const payment=await setting(env,"payment",{});
     const contact=await setting(env,"contact",{});
-    return json({ok:true,user,products,announcements:sorted,store,payment:{configured:!!(payment.promptpayId&&payment.qrEnabled),promptpayId:payment.promptpayId||"",promptpayType:payment.promptpayType||"phone",recipientName:payment.recipientName||""},contact});
+    return json({ok:true,user,products,announcements:sorted,coupons,faqs,store,payment:{configured:!!(payment.promptpayId&&payment.qrEnabled),promptpayId:payment.promptpayId||"",promptpayType:payment.promptpayType||"phone",recipientName:payment.recipientName||""},contact});
   }
   if(path==="/api/auth/logout" && req.method==="POST") return new Response(JSON.stringify({ok:true}),{status:200,headers:{"content-type":"application/json; charset=utf-8","set-cookie":clearCookie(COOKIE)}});
   if(path==="/api/profile" && req.method==="PATCH") {
@@ -310,7 +318,30 @@ async function handleApi(req,url,env,user) {
   if(path==="/api/me/orders" && req.method==="GET") {
     const u=await requireUser(req,env);
     const r=await env.DB.prepare("SELECT id,status,data,created_at,updated_at FROM records WHERE kind='order' AND owner_id=? ORDER BY created_at DESC LIMIT 100").bind(u.id).all();
+    return json({ok:true,items:(r.results||[]).map(publicOrderView)});
+  }
+
+  if(path==="/api/me/coupons" && req.method==="GET") {
+    await requireUser(req,env);
+    const items=(await listRecords(env,"coupon",500)).filter(x=>x.status==="active" && (!x.data.startsAt || new Date(x.data.startsAt)<=new Date()) && (!x.data.expiresAt || new Date(x.data.expiresAt)>new Date()));
+    return json({ok:true,items:items.map(x=>({id:x.id,code:x.data.code,type:x.data.type,value:x.data.value,minSpend:x.data.minSpend,expiresAt:x.data.expiresAt,description:x.data.description}))});
+  }
+  if(path==="/api/me/refunds" && req.method==="GET") {
+    const u=await requireUser(req,env);
+    const r=await env.DB.prepare("SELECT id,status,data,created_at,updated_at FROM records WHERE kind='refund' AND owner_id=? ORDER BY created_at DESC LIMIT 100").bind(u.id).all();
     return json({ok:true,items:(r.results||[]).map(x=>({...x,data:parse(x.data,{})}))});
+  }
+  if(path==="/api/refunds" && req.method==="POST") {
+    const u=await requireUser(req,env),b=await req.json();
+    const order=await getOwnerOrder(env,u,String(b.orderId||""));
+    if(!order || order.status!=="completed") return fail(400);
+    const prior=await env.DB.prepare("SELECT id FROM records WHERE kind='refund' AND owner_id=? AND json_extract(data,'$.orderId')=? AND status IN ('pending','approved','refunded') LIMIT 1").bind(u.id,order.id).first();
+    if(prior) return fail(409);
+    const refund=await createRecord(env,"refund",{orderId:order.id,orderNo:order.data.orderNo,amount:Number(order.data.total||0),reason:String(b.reason||"").slice(0,1500),bankName:String(b.bankName||"").slice(0,100),accountName:String(b.accountName||"").slice(0,120),accountNumber:String(b.accountNumber||"").slice(0,60)},u.id,"pending");
+    await notifyAdmins(env,"มีคำร้องขอคืนเงิน",order.data.orderNo+" รอตรวจสอบ","/admin/refunds");
+    await notify(env,u.id,"ได้รับคำร้องขอคืนเงินแล้ว","ร้านได้รับคำร้องและกำลังตรวจสอบ","/account");
+    await audit(env,u,"refund.create","refund",refund.id,{orderId:order.id});
+    return json({ok:true,id:refund.id},201);
   }
   if(path==="/api/me/notifications" && req.method==="GET") {
     const u=await requireUser(req,env);
@@ -353,12 +384,23 @@ async function handleApi(req,url,env,user) {
     await audit(env,u,"order.create","order",created.id,{orderNo,total});
     const payment=await setting(env,"payment",{});
     const qrPayload=payment.promptpayId && payment.qrEnabled ? promptpayPayload(payment.promptpayId,payment.promptpayType||"phone",total) : null;
-    return json({ok:true,order:{id:created.id,...created.data,status:created.status},payment:{configured:!!qrPayload,qrPayload,recipientName:payment.recipientName||"",amount:total,expiryMinutes:Number(payment.paymentExpiryMinutes||30)}},201);
+    return json({ok:true,order:{...publicOrderView(created),id:created.id,status:created.status},payment:{configured:!!qrPayload,qrPayload,recipientName:payment.recipientName||"",amount:total,expiryMinutes:Number(payment.paymentExpiryMinutes||30)}},201);
+  }
+
+  const cancelMatch=path.match(/^\/api\/orders\/([^/]+)\/cancel$/);
+  if(cancelMatch && req.method==="POST") {
+    const u=await requireUser(req,env),order=await getOwnerOrder(env,u,cancelMatch[1]);
+    if(!order || !["pending_payment","payment_failed"].includes(order.status)) return fail(400);
+    order.data.history=(order.data.history||[]).concat([{status:"cancelled",at:now(),by:u.id}]);
+    await env.DB.prepare("UPDATE records SET status='cancelled',data=?,updated_at=? WHERE id=?").bind(JSON.stringify(order.data),now(),order.id).run();
+    await notifyAdmins(env,"ลูกค้ายกเลิกคำสั่งซื้อ",order.data.orderNo||order.id,"/admin/orders");
+    await audit(env,u,"order.cancel","order",order.id,{});
+    return json({ok:true});
   }
   const omatch=path.match(/^\/api\/orders\/([^/]+)$/);
   if(omatch && req.method==="GET") {
     const u=await requireUser(req,env),o=await getOwnerOrder(env,u,omatch[1]);
-    return o?json({ok:true,order:o}):fail(404);
+    return o?json({ok:true,order:publicOrderView(o)}):fail(404);
   }
   if(path==="/api/agent/apply" && req.method==="POST") {
     const u=await requireUser(req,env);
@@ -557,6 +599,18 @@ async function handleApi(req,url,env,user) {
     await audit(env,a,"user.update","user",target.id,b);
     return json({ok:true});
   }
+
+  if(path==="/api/admin/notifications" && req.method==="GET") {
+    await requireAdmin(req,env,"notifications");
+    const r=await env.DB.prepare("SELECT n.*,u.name AS recipient_name,u.email AS recipient_email FROM notifications n LEFT JOIN users u ON u.id=n.user_id ORDER BY n.created_at DESC LIMIT 300").all();
+    return json({ok:true,items:r.results||[]});
+  }
+  const adminNotifRead=path.match(/^\/api\/admin\/notifications\/([^/]+)\/read$/);
+  if(adminNotifRead && req.method==="POST") {
+    await requireAdmin(req,env,"notifications");
+    await env.DB.prepare("UPDATE notifications SET read_at=? WHERE id=?").bind(now(),adminNotifRead[1]).run();
+    return json({ok:true});
+  }
   if(path==="/api/admin/email-logs" && req.method==="GET") {
     await requireAdmin(req,env,"email");
     const r=await env.DB.prepare("SELECT * FROM email_logs ORDER BY created_at DESC LIMIT 200").all();
@@ -621,7 +675,7 @@ async function handleApi(req,url,env,user) {
   if(listMatch || itemMatch) {
     const kind=(listMatch||itemMatch)[1];
     if(!RESOURCE_KINDS.has(kind)) return fail(404);
-    const area=kind==="order"?"orders":kind==="announcement"?"announcements":kind==="product"?"products":kind==="coupon"?"coupons":kind==="agent_application"?"agents":kind==="ticket"?"support":"settings";
+    const area=kind==="order"?"orders":kind==="announcement"?"announcements":kind==="product"?"products":kind==="coupon"?"coupons":kind==="agent_application"?"agents":kind==="ticket"?"support":kind==="refund"?"finance":kind==="faq"?"content":"settings";
     const a=await requireAdmin(req,env,area);
     if(listMatch && req.method==="GET") return json({ok:true,items:await listRecords(env,kind,500)});
     if(listMatch && req.method==="POST") {
@@ -649,6 +703,22 @@ async function handleApi(req,url,env,user) {
       await audit(env,a,"record.delete",kind,old.id,{});
       return json({ok:true});
     }
+  }
+
+  const refundStatus=path.match(/^\/api\/admin\/refunds\/([^/]+)\/status$/);
+  if(refundStatus && req.method==="POST") {
+    const a=await requireAdmin(req,env,"finance"),b=await req.json(),refund=await readRecord(env,"refund",refundStatus[1]);
+    if(!refund || !["approved","rejected","refunded"].includes(b.status)) return fail(400);
+    await updateRecord(env,"refund",refund.id,{status:b.status,data:{reviewNote:String(b.note||"").slice(0,800),reviewedBy:a.id,reviewedAt:now()}});
+    const customer=await env.DB.prepare("SELECT id,email,name FROM users WHERE id=?").bind(refund.owner_id).first();
+    if(b.status==="refunded") await env.DB.prepare("UPDATE records SET status='refunded',updated_at=? WHERE id=? AND kind='order'").bind(now(),refund.data.orderId).run();
+    if(customer) {
+      const title=b.status==="rejected"?"คำร้องขอคืนเงินไม่ผ่าน":"อัปเดตคำร้องขอคืนเงิน";
+      await notify(env,customer.id,title,b.status==="refunded"?"ร้านคืนเงินเรียบร้อยแล้ว":b.status==="approved"?"ร้านอนุมัติคำร้องขอคืนเงินแล้ว":"ร้านไม่อนุมัติคำร้องขอคืนเงิน","/account");
+      await sendMail(env,customer.email,"ormorstore แจ้งผลคำร้องขอคืนเงิน","<h2>"+escapeHtml(title)+"</h2><p>เลขคำสั่งซื้อ: "+escapeHtml(refund.data.orderNo||"")+"</p><p>"+escapeHtml(b.status==="refunded"?"ร้านคืนเงินเรียบร้อยแล้ว":b.status==="approved"?"ร้านอนุมัติคำร้องขอคืนเงินแล้ว":"ร้านไม่อนุมัติคำร้องขอคืนเงิน")+"</p>",refund.id,"refund_status");
+    }
+    await audit(env,a,"refund."+b.status,"refund",refund.id,{orderId:refund.data.orderId});
+    return json({ok:true});
   }
   if(path==="/api/admin/activities" && req.method==="GET") {
     await requireAdmin(req,env,"activity");
