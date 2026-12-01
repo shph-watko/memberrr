@@ -631,7 +631,7 @@ async function handleApi(req,url,env,user) {
     const to=String(b.to||a.email);
     if(!to.includes("@")) return fail(400);
     const ok=await sendMail(env,to,"ทดสอบการแจ้งเตือนจาก ormorstore","<h2>ทดสอบการส่งอีเมล</h2><p>ระบบแจ้งเตือนของ ormorstore ส่งอีเมลทดสอบได้แล้ว</p>",null,"test");
-    return json({ok,configured:!!env.GMAIL_REFRESH_TOKEN});
+    return json({ok,configured:!!((env.GMAIL_APP_PASSWORD&&env.GMAIL_SENDER)||(env.GMAIL_REFRESH_TOKEN&&env.GOOGLE_CLIENT_ID&&env.GOOGLE_CLIENT_SECRET))});
   }
   const fetchedMatch=path.match(/^\/api\/admin\/orders\/([^/]+)\/mark-email-fetched$/);
   if(fetchedMatch && req.method==="POST") {
