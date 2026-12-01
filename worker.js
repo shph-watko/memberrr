@@ -363,15 +363,26 @@ async function handleApi(req,url,env,user) {
     }
     const files=form.getAll("files").filter(f=>typeof f==="object" && f.size>0);
     if(!files.length || files.length>15) return fail(400);
+    if(category==="slip" && parent?.kind==="order" && !["pending_payment","payment_failed"].includes(parent.status)) return fail(409);
     const out=[];
     for(const file of files) {
       if(file.size>75*1024*1024) return fail(413);
+      const digest=await crypto.subtle.digest("SHA-256",await file.arrayBuffer());
+      const sha256=Array.from(new Uint8Array(digest)).map(b=>b.toString(16).padStart(2,"0")).join("");
+      if(category==="slip") {
+        const duplicate=await env.DB.prepare("SELECT id,record_id FROM files WHERE category='slip' AND sha256=? LIMIT 1").bind(sha256).first();
+        if(duplicate) {
+          await audit(env,u,"slip.duplicate","file",duplicate.id,{attemptedOrderId:recordId});
+          await notifyAdmins(env,"ตรวจพบสลิปซ้ำ","มีการส่งหลักฐานชำระเงินที่ซ้ำกับรายการเดิม","/admin/payments");
+          return fail(409);
+        }
+      }
       const fileId=id(),filename=String(file.name||"file").replace(/[\\/\r\n]/g,"_").slice(0,180);
       const objectKey="uploads/"+new Date().toISOString().slice(0,10)+"/"+fileId;
       await env.FILES.put(objectKey,file.stream(),{httpMetadata:{contentType:file.type||"application/octet-stream"}});
       const visibility=(category==="announcement"||category==="product")?"public":"private";
-      await env.DB.prepare("INSERT INTO files(id,owner_id,record_id,category,object_key,filename,content_type,size,visibility,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
-        .bind(fileId,u.id,recordId||null,category,objectKey,filename,file.type||"application/octet-stream",file.size,visibility,now()).run();
+      await env.DB.prepare("INSERT INTO files(id,owner_id,record_id,category,object_key,filename,content_type,size,visibility,created_at,sha256) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+        .bind(fileId,u.id,recordId||null,category,objectKey,filename,file.type||"application/octet-stream",file.size,visibility,now(),sha256).run();
       out.push({id:fileId,filename,contentType:file.type||"application/octet-stream",size:file.size,url:"/api/files/"+fileId});
       if(category==="slip" && parent?.kind==="order") {
         const order=parseOrder(parent);
@@ -460,7 +471,9 @@ async function handleApi(req,url,env,user) {
   const userMatch=path.match(/^\/api\/admin\/users\/([^/]+)$/);
   if(userMatch && req.method==="PATCH") {
     const a=await requireAdmin(req,env,"members"),b=await req.json(),target=await env.DB.prepare("SELECT id,role FROM users WHERE id=?").bind(userMatch[1]).first();
-    if(!target || target.role==="owner" && a.role!=="owner") return fail(403);
+    if(!target || (target.role==="owner" && a.role!=="owner")) return fail(403);
+    if(b.role!==undefined && ["owner","admin","manager"].includes(String(b.role)) && a.role!=="owner") return fail(403);
+    if(a.role!=="owner" && ["admin","manager"].includes(target.role) && b.role!==undefined && b.role!==target.role) return fail(403);
     const fields=[],values=[];
     for(const k of ["name","role","status"]) if(b[k]!==undefined){fields.push(k+"=?");values.push(String(b[k]));}
     if(b.permissions!==undefined){fields.push("permissions=?");values.push(JSON.stringify(b.permissions));}
