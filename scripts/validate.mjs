@@ -5,7 +5,8 @@ const worker = readFileSync(new URL("../worker.js", import.meta.url), "utf8");
 const pageModule = readFileSync(new URL("../page.js", import.meta.url), "utf8");
 const prefix = "export const PAGE = ";
 assert.ok(pageModule.startsWith(prefix), "page.js must export PAGE");
-const html = JSON.parse(pageModule.slice(prefix.length).trim().replace(/;\\s*$/, ""));
+const serializedPage = pageModule.slice(prefix.length).trim();
+const html = JSON.parse(serializedPage.endsWith(";") ? serializedPage.slice(0, -1) : serializedPage);
 assert.ok(html.startsWith("<!doctype html>"), "PAGE must contain a complete HTML document");
 
 const scriptStart = html.lastIndexOf("<script>");
