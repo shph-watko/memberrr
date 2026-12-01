@@ -498,7 +498,7 @@ async function handleApi(req,url,env,user) {
         const digest=await crypto.subtle.digest("SHA-256",await file.arrayBuffer());
         sha256=Array.from(new Uint8Array(digest)).map(b=>b.toString(16).padStart(2,"0")).join("");
         const duplicate=await env.DB.prepare("SELECT id,record_id FROM files WHERE category='slip' AND sha256=? LIMIT 1").bind(sha256).first();
-        if(duplicate) {
+        if(duplicate && duplicate.record_id!==recordId) {
           await audit(env,u,"slip.duplicate","file",duplicate.id,{attemptedOrderId:recordId});
           await notifyAdmins(env,"ตรวจพบสลิปซ้ำ","มีการส่งหลักฐานชำระเงินที่ซ้ำกับรายการเดิม","/admin/payments");
           return fail(409);
@@ -507,7 +507,7 @@ async function handleApi(req,url,env,user) {
       const fileId=id(),filename=String(file.name||"file").replace(/[\\/\r\n]/g,"_").slice(0,180);
       const objectKey="uploads/"+new Date().toISOString().slice(0,10)+"/"+fileId;
       await env.FILES.put(objectKey,file.stream(),{httpMetadata:{contentType:file.type||"application/octet-stream"}});
-      const visibility=(category==="announcement"||category==="product")?"public":"private";
+      const visibility=category==="product"?"public":"private";
       await env.DB.prepare("INSERT INTO files(id,owner_id,record_id,category,object_key,filename,content_type,size,visibility,created_at,sha256) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
         .bind(fileId,u.id,recordId||null,category,objectKey,filename,file.type||"application/octet-stream",file.size,visibility,now(),sha256).run();
       out.push({id:fileId,filename,contentType:file.type||"application/octet-stream",size:file.size,url:"/api/files/"+fileId});
@@ -756,7 +756,7 @@ export default {
   if(req.method==="OPTIONS") return new Response(null,{status:204,headers:{"access-control-allow-origin":url.origin,"access-control-allow-methods":"GET,POST,PATCH,PUT,DELETE,OPTIONS","access-control-allow-headers":"content-type","access-control-allow-credentials":"true"}});
   try {
    if(url.pathname==="/auth/google") {
-    if(!env.GOOGLE_CLIENT_ID||!env.GOOGLE_REDIRECT_URI||!env.SESSION_SECRET) return new Response("ระบบยังไม่พร้อมให้เข้าสู่ระบบ กรุณาติดต่อร้านค้า",{status:503});
+    if(!env.GOOGLE_CLIENT_ID||!env.GOOGLE_REDIRECT_URI||!env.SESSION_SECRET) return Response.redirect(url.origin+"/?login=failed",302);
     const state=b64u(crypto.getRandomValues(new Uint8Array(24)));
     const u=new URL("https://accounts.google.com/o/oauth2/v2/auth");
     u.searchParams.set("client_id",env.GOOGLE_CLIENT_ID);u.searchParams.set("redirect_uri",env.GOOGLE_REDIRECT_URI);
