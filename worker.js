@@ -463,7 +463,7 @@ async function handleApi(req,url,env,user) {
   }
   if(path==="/api/files" && req.method==="GET") {
     const u=await requireUser(req,env);
-    const r=await env.DB.prepare("SELECT id,record_id,category,filename,content_type,size,created_at FROM files WHERE owner_id=? ORDER BY created_at DESC LIMIT 100").bind(u.id).all();
+    const r=await env.DB.prepare("SELECT DISTINCT f.id,f.record_id,f.category,f.filename,f.content_type,f.size,f.created_at FROM files f LEFT JOIN records r ON r.id=f.record_id WHERE f.owner_id=? OR (r.owner_id=? AND r.kind='order') ORDER BY f.created_at DESC LIMIT 100").bind(u.id,u.id).all();
     return json({ok:true,items:r.results||[]});
   }
   const fileMatch=path.match(/^\/api\/files\/([^/]+)$/);
