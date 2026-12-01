@@ -1,0 +1,10 @@
+# ตั้งค่าผ่าน Cloudflare Worker Variables / Secrets
+OWNER_EMAIL=owner@example.com
+GOOGLE_REDIRECT_URI=https://<worker-domain>/auth/callback
+GMAIL_SENDER=store@example.com
+
+# ตั้งเป็น Secrets ไม่ใช่ plain text
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+SESSION_SECRET=
+GMAIL_REFRESH_TOKEN=
