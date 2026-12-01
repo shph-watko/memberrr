@@ -2,7 +2,7 @@ import { PAGE } from "./page.js";
 
 const COOKIE = "ormor_session";
 const ORDER_STATUSES = ["pending_payment","awaiting_review","payment_failed","paid","processing","waiting_info","completed","cancelled","refunded"];
-const RESOURCE_KINDS = new Set(["product","coupon","ticket","ticket_message","refund","agent_application","agent_level","banner","faq","delivery","announcement","email_template"]);
+const RESOURCE_KINDS = new Set(["product","order","coupon","ticket","ticket_message","refund","agent_application","agent_level","banner","faq","delivery","announcement","email_template"]);
 const json = (data, status=200, headers={}) => new Response(JSON.stringify(data), {status,headers:{"content-type":"application/json; charset=utf-8","cache-control":"no-store",...headers}});
 const fail = (status=400) => json({ok:false,message:"เกิดข้อผิดพลาด ไม่สามารถทำรายการได้"},status);
 const now = () => new Date().toISOString();
@@ -100,7 +100,7 @@ async function readRecord(env,kind,recordId) {
 function recordView(row) { return {...row,data:parse(row.data,{})}; }
 async function createRecord(env,kind,data,owner=null,status="active",sortOrder=0) {
   const rid=id(),ts=now();
-  await env.DB.prepare("INSERT INTO records(id,kind,owner_id,status,sort_order,data,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)")
+  await env.DB.prepare("INSERT INTO records(id,kind,owner_id,status,sort_order,data,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)")
     .bind(rid,kind,owner,status,sortOrder,JSON.stringify(data),ts,ts).run();
   return await readRecord(env,kind,rid);
 }
@@ -224,7 +224,7 @@ async function handleApi(req,url,env,user) {
     const contact=await setting(env,"contact",{});
     return json({ok:true,user,products,announcements:sorted,store,payment:{configured:!!(payment.promptpayId&&payment.qrEnabled),promptpayId:payment.promptpayId||"",promptpayType:payment.promptpayType||"phone",recipientName:payment.recipientName||""},contact});
   }
-  if(path==="/api/auth/logout" && req.method==="POST") return json({ok:true},{200,headers:{"set-cookie":clearCookie(COOKIE)}});
+  if(path==="/api/auth/logout" && req.method==="POST") return new Response(JSON.stringify({ok:true}),{status:200,headers:{"content-type":"application/json; charset=utf-8","set-cookie":clearCookie(COOKIE)}});
   if(path==="/api/profile" && req.method==="PATCH") {
     const u=await requireUser(req,env),b=await req.json();
     const name=String(b.name||"").trim().slice(0,90);
@@ -335,7 +335,7 @@ async function handleApi(req,url,env,user) {
       const fileId=id(),filename=String(file.name||"file").replace(/[\\/\r\n]/g,"_").slice(0,180);
       const objectKey="uploads/"+new Date().toISOString().slice(0,10)+"/"+fileId;
       await env.FILES.put(objectKey,file.stream(),{httpMetadata:{contentType:file.type||"application/octet-stream"}});
-      const visibility=category==="announcement"?"public":"private";
+      const visibility=(category==="announcement"||category==="product")?"public":"private";
       await env.DB.prepare("INSERT INTO files(id,owner_id,record_id,category,object_key,filename,content_type,size,visibility,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
         .bind(fileId,u.id,recordId||null,category,objectKey,filename,file.type||"application/octet-stream",file.size,visibility,now()).run();
       out.push({id:fileId,filename,contentType:file.type||"application/octet-stream",size:file.size,url:"/api/files/"+fileId});
@@ -407,6 +407,25 @@ async function handleApi(req,url,env,user) {
     const ok=await sendMail(env,to,"ทดสอบการแจ้งเตือนจาก ormorstore","<h2>ทดสอบการส่งอีเมล</h2><p>ระบบแจ้งเตือนของ ormorstore ส่งอีเมลทดสอบได้แล้ว</p>",null,"test");
     return json({ok,configured:!!env.GMAIL_REFRESH_TOKEN});
   }
+  const fetchedMatch=path.match(/^\/api\/admin\/orders\/([^/]+)\/mark-email-fetched$/);
+  if(fetchedMatch && req.method==="POST") {
+    const a=await requireAdmin(req,env,"apps"),order=await readRecord(env,"order",fetchedMatch[1]);
+    if(!order || !(order.data.items||[]).some(i=>i.category==="app")) return fail(400);
+    if(order.data.emailFetched) return fail(409);
+    order.data.emailFetched=true;
+    order.data.emailFetchedAt=now();
+    order.data.history=(order.data.history||[]).concat([{action:"email_fetched",at:now(),by:a.id}]);
+    await env.DB.prepare("UPDATE records SET status='completed',data=?,updated_at=? WHERE id=?").bind(JSON.stringify(order.data),now(),order.id).run();
+    const customer=await env.DB.prepare("SELECT id,email,name FROM users WHERE id=?").bind(order.owner_id).first();
+    if(customer) {
+      await notify(env,customer.id,"ดึงอีเมลเรียบร้อยแล้ว","ร้านดำเนินการตามคำสั่งซื้อและดึงอีเมลเรียบร้อยแล้ว","/orders");
+      const subject="ormorstore แจ้งว่าดึงอีเมลเรียบร้อยแล้ว";
+      const body="<h2>ดำเนินการเรียบร้อยแล้ว</h2><p>เรียนคุณ "+escapeHtml(customer.name)+"</p><p>ทางร้าน ormorstore ขอแจ้งว่าได้ดำเนินการตามคำสั่งซื้อและดึงอีเมลเรียบร้อยแล้ว</p><p><b>เลขคำสั่งซื้อ:</b> "+escapeHtml(order.data.orderNo||order.id)+"</p><p><b>สินค้า:</b> "+escapeHtml((order.data.items||[]).map(i=>i.title).join(", "))+"</p><p>เข้าสู่ระบบเพื่อดูรายละเอียดคำสั่งซื้อของคุณ</p><p>ขอบคุณที่ใช้บริการ ormorstore</p>";
+      await sendMail(env,customer.email,subject,body,order.id,"email_fetched");
+    }
+    await audit(env,a,"order.email_fetched","order",order.id,{});
+    return json({ok:true});
+  }
   const statusMatch=path.match(/^\/api\/admin\/orders\/([^/]+)\/status$/);
   if(statusMatch && req.method==="POST") {
     const a=await requireAdmin(req,env,"orders"),b=await req.json(),order=await readRecord(env,"order",statusMatch[1]);
@@ -438,7 +457,7 @@ async function handleApi(req,url,env,user) {
   if(listMatch || itemMatch) {
     const kind=(listMatch||itemMatch)[1];
     if(!RESOURCE_KINDS.has(kind)) return fail(404);
-    const area=kind==="announcement"?"announcements":kind==="product"?"products":kind==="coupon"?"coupons":kind==="agent_application"?"agents":kind==="ticket"?"support":"settings";
+    const area=kind==="order"?"orders":kind==="announcement"?"announcements":kind==="product"?"products":kind==="coupon"?"coupons":kind==="agent_application"?"agents":kind==="ticket"?"support":"settings";
     const a=await requireAdmin(req,env,area);
     if(listMatch && req.method==="GET") return json({ok:true,items:await listRecords(env,kind,500)});
     if(listMatch && req.method==="POST") {
