@@ -637,14 +637,15 @@ async function handleApi(req,url,env,user) {
   const fetchedMatch=path.match(/^\/api\/admin\/orders\/([^/]+)\/mark-email-fetched$/);
   if(fetchedMatch && req.method==="POST") {
     const a=await requireAdmin(req,env,"apps"),order=await readRecord(env,"order",fetchedMatch[1]);
-    if(!order || !(order.data.items||[]).some(i=>i.category==="app")) return fail(400);
+    if(!order || !(order.data.items||[]).some(i=>i.category==="app") || !["paid","processing","waiting_info"].includes(order.status)) return fail(400);
     if(order.data.emailFetched) return fail(409);
     order.data.emailFetched=true;
     order.data.emailFetchedAt=now();
     order.data.history=(order.data.history||[]).concat([{action:"email_fetched",at:now(),by:a.id}]);
     await env.DB.prepare("UPDATE records SET status='completed',data=?,updated_at=? WHERE id=?").bind(JSON.stringify(order.data),now(),order.id).run();
-    const customer=await env.DB.prepare("SELECT id,email,name FROM users WHERE id=?").bind(order.owner_id).first();
+    const customer=await env.DB.prepare("SELECT id,email,name,total_spend FROM users WHERE id=?").bind(order.owner_id).first();
     if(customer) {
+      await env.DB.prepare("UPDATE users SET total_spend=total_spend+?,updated_at=? WHERE id=?").bind(Number(order.data.total||0),now(),customer.id).run();
       await notify(env,customer.id,"ดึงอีเมลเรียบร้อยแล้ว","ร้านดำเนินการตามคำสั่งซื้อและดึงอีเมลเรียบร้อยแล้ว","/orders");
       const subject="ormorstore แจ้งว่าดึงอีเมลเรียบร้อยแล้ว";
       const body="<h2>ดำเนินการเรียบร้อยแล้ว</h2><p>เรียนคุณ "+escapeHtml(customer.name)+"</p><p>ทางร้าน ormorstore ขอแจ้งว่าได้ดำเนินการตามคำสั่งซื้อและดึงอีเมลเรียบร้อยแล้ว</p><p><b>เลขคำสั่งซื้อ:</b> "+escapeHtml(order.data.orderNo||order.id)+"</p><p><b>สินค้า:</b> "+escapeHtml((order.data.items||[]).map(i=>i.title).join(", "))+"</p><p>เข้าสู่ระบบเพื่อดูรายละเอียดคำสั่งซื้อของคุณ</p><p>ขอบคุณที่ใช้บริการ ormorstore</p>";
