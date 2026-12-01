@@ -119,7 +119,7 @@ async function updateRecord(env,kind,rid,patch) {
     .bind(JSON.stringify(data),status,sortOrder,now(),rid,kind).run();
   return await readRecord(env,kind,rid);
 }
-function base64Utf8(value) { return btoa(unescape(encodeURIComponent(String(value??""))); }
+function base64Utf8(value) { return btoa(unescape(encodeURIComponent(String(value??"")))); }
 function wrapBase64(value,width=76) { return String(value).match(new RegExp(".{1,"+width+"}","g"))?.join("\r\n")||""; }
 async function sendGmailSmtp(env,to,subject,bodyHtml) {
   const sender=String(env.GMAIL_SENDER||"").trim();
