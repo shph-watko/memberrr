@@ -357,29 +357,39 @@ async function handleApi(req,url,env,user) {
   if(path==="/api/orders" && req.method==="POST") {
     const u=await requireUser(req,env),b=await req.json();
     if(!Array.isArray(b.items)||!b.items.length) return fail(400);
-    const items=[],nowIso=now(); let subtotal=0;
+    const items=[],nowIso=now(); let subtotal=0,totalCost=0;
     for(const line of b.items.slice(0,30)) {
       const p=await readRecord(env,"product",String(line.productId||""));
       const qty=Math.max(1,Math.min(99,Number(line.qty)||1));
       if(!p||p.status!=="active") return fail(400);
       const price=Number(u.role==="agent"||u.role==="reseller" ? (p.data.agentPrice||p.data.price) : p.data.price);
       if(!Number.isFinite(price)||price<0) return fail(400);
-      items.push({productId:p.id,title:p.data.title||"สินค้า",category:p.data.category||"app",qty,unitPrice:price,subtotal:price*qty,details:line.details||{}});
+      const unitCost=Math.max(0,Number(p.data.cost||0));
+      items.push({productId:p.id,title:p.data.title||"สินค้า",category:p.data.category||"app",qty,unitPrice:price,subtotal:price*qty,unitCost,costSubtotal:unitCost*qty,details:line.details||{}});
       subtotal+=price*qty;
+      totalCost+=unitCost*qty;
     }
-    let discount=0,coupon=null;
+    let discount=0,coupon=null,appliedCoupon=null;
     if(b.couponCode) {
       const list=await listRecords(env,"coupon",1000);
-      const c=list.find(x=>x.status==="active" && String(x.data.code||"").toLowerCase()===String(b.couponCode).toLowerCase());
-      if(c && (!c.data.expiresAt || new Date(c.data.expiresAt)>new Date()) && subtotal>=Number(c.data.minSpend||0)) {
-        discount=c.data.type==="percent"?subtotal*Math.min(100,Number(c.data.value||0))/100:Math.min(subtotal,Number(c.data.value||0));
-        coupon=c.id;
+      const c=list.find(x=>x.status==="active" && String(x.data.code||"").trim().toLowerCase()===String(b.couponCode).trim().toLowerCase());
+      if(!c || (c.data.startsAt && new Date(c.data.startsAt)>new Date()) || (c.data.expiresAt && new Date(c.data.expiresAt)<=new Date()) || subtotal<Number(c.data.minSpend||0)) return fail(400);
+      if(Number(c.data.usageLimit||0)>0 && Number(c.data.usageCount||0)>=Number(c.data.usageLimit)) return fail(400);
+      if(Number(c.data.perUserLimit||0)>0) {
+        const prior=await env.DB.prepare("SELECT data FROM records WHERE kind='order' AND owner_id=?").bind(u.id).all();
+        const used=(prior.results||[]).filter(x=>parse(x.data,{}).coupon===c.id).length;
+        if(used>=Number(c.data.perUserLimit)) return fail(400);
       }
+      if(Array.isArray(c.data.categories) && c.data.categories.length && items.some(i=>!c.data.categories.includes(i.category))) return fail(400);
+      if(Array.isArray(c.data.productIds) && c.data.productIds.length && items.some(i=>!c.data.productIds.includes(i.productId))) return fail(400);
+      discount=c.data.type==="percent"?subtotal*Math.min(100,Number(c.data.value||0))/100:Math.min(subtotal,Number(c.data.value||0));
+      coupon=c.id;appliedCoupon=c;
     }
     const total=Math.max(0,Math.round((subtotal-discount)*100)/100);
     const orderNo="OM"+new Date().toISOString().slice(2,10).replace(/-/g,"")+Math.random().toString(36).slice(2,7).toUpperCase();
-    const data={orderNo,items,subtotal,discount,total,coupon,customer:{name:u.name,email:u.email},details:b.details||{},history:[{status:"pending_payment",at:nowIso,by:u.id}],slipId:null};
+    const data={orderNo,items,subtotal,discount,total,coupon,totalCost,customer:{name:u.name,email:u.email},details:b.details||{},history:[{status:"pending_payment",at:nowIso,by:u.id}],slipId:null};
     const created=await createRecord(env,"order",data,u.id,"pending_payment",0);
+    if(appliedCoupon) await updateRecord(env,"coupon",appliedCoupon.id,{data:{usageCount:Number(appliedCoupon.data.usageCount||0)+1}});
     await notifyAdmins(env,"มีคำสั่งซื้อใหม่",orderNo+" ยอด "+total.toFixed(2)+" บาท","/admin/orders");
     await audit(env,u,"order.create","order",created.id,{orderNo,total});
     const payment=await setting(env,"payment",{});
@@ -729,9 +739,13 @@ async function handleApi(req,url,env,user) {
     await requireAdmin(req,env,"finance");
     const r=await env.DB.prepare("SELECT status,data,created_at FROM records WHERE kind='order' ORDER BY created_at DESC LIMIT 2000").all();
     const rows=(r.results||[]).map(x=>({...x,data:parse(x.data,{})}));
-    const paid=rows.filter(x=>["paid","processing","waiting_info","completed","refunded"].includes(x.status));
+    const paid=rows.filter(x=>["paid","processing","waiting_info","completed"].includes(x.status));
     const total=arr=>arr.reduce((s,x)=>s+Number(x.data.total||0),0);
-    return json({ok:true,summary:{orders:rows.length,paid:paid.length,gross:total(paid),today:total(paid.filter(x=>x.created_at.startsWith(now().slice(0,10)))),month:total(paid.filter(x=>x.created_at.slice(0,7)===now().slice(0,7)))},items:rows.slice(0,100)});
+    const cost=arr=>arr.reduce((s,x)=>s+Number(x.data.totalCost||0),0);
+    const today=now().slice(0,10),month=now().slice(0,7),year=now().slice(0,4);
+    const byCategory={};
+    for(const order of paid) for(const item of (order.data.items||[])) byCategory[item.category]=(byCategory[item.category]||0)+Number(item.subtotal||0);
+    return json({ok:true,summary:{orders:rows.length,paid:paid.length,gross:total(paid),cost:cost(paid),profit:total(paid)-cost(paid),today:total(paid.filter(x=>x.created_at.startsWith(today))),month:total(paid.filter(x=>x.created_at.slice(0,7)===month)),year:total(paid.filter(x=>x.created_at.slice(0,4)===year)),byCategory},items:rows.slice(0,100)});
   }
   return fail(404);
 }
