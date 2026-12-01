@@ -294,6 +294,40 @@ async function handleApi(req,url,env,user) {
     await notifyAdmins(env,"มีใบสมัครตัวแทนใหม่",u.name+" ส่งใบสมัครตัวแทน","/admin/agents");
     return json({ok:true,id:item.id},201);
   }
+
+  if(path==="/api/me/tickets" && req.method==="GET") {
+    const u=await requireUser(req,env);
+    const r=await env.DB.prepare("SELECT id,status,data,created_at,updated_at FROM records WHERE kind='ticket' AND owner_id=? ORDER BY created_at DESC LIMIT 100").bind(u.id).all();
+    return json({ok:true,items:(r.results||[]).map(x=>({...x,data:parse(x.data,{})}))});
+  }
+  const memberTicketReply=path.match(/^\/api\/tickets\/([^/]+)\/reply$/);
+  if(memberTicketReply && req.method==="POST") {
+    const u=await requireUser(req,env),ticket=await readRecord(env,"ticket",memberTicketReply[1]),b=await req.json();
+    if(!ticket || ticket.owner_id!==u.id) return fail(404);
+    const message=String(b.message||"").trim().slice(0,5000);
+    if(!message) return fail(400);
+    ticket.data.messages=(ticket.data.messages||[]).concat([{by:"customer",userId:u.id,name:u.name,message,at:now()}]);
+    await env.DB.prepare("UPDATE records SET data=?,status='open',updated_at=? WHERE id=?").bind(JSON.stringify(ticket.data),now(),ticket.id).run();
+    await notifyAdmins(env,"ลูกค้าตอบกลับข้อความ",u.name+" ส่งข้อความเพิ่มเติม","/admin/support");
+    await audit(env,u,"ticket.reply","ticket",ticket.id,{});
+    return json({ok:true});
+  }
+  const adminTicketReply=path.match(/^\/api\/admin\/tickets\/([^/]+)\/reply$/);
+  if(adminTicketReply && req.method==="POST") {
+    const a=await requireAdmin(req,env,"support"),ticket=await readRecord(env,"ticket",adminTicketReply[1]),b=await req.json();
+    if(!ticket) return fail(404);
+    const message=String(b.message||"").trim().slice(0,5000);
+    if(!message) return fail(400);
+    ticket.data.messages=(ticket.data.messages||[]).concat([{by:"admin",userId:a.id,name:a.name,message,at:now()}]);
+    await env.DB.prepare("UPDATE records SET data=?,status='answered',updated_at=? WHERE id=?").bind(JSON.stringify(ticket.data),now(),ticket.id).run();
+    const customer=await env.DB.prepare("SELECT id,email,name FROM users WHERE id=?").bind(ticket.owner_id).first();
+    if(customer) {
+      await notify(env,customer.id,"แอดมินตอบกลับแล้ว",ticket.data.subject||"มีข้อความตอบกลับ","/account");
+      await sendMail(env,customer.email,"ormorstore ตอบกลับคำถามของคุณ","<h2>แอดมินตอบกลับแล้ว</h2><p>เรียนคุณ "+escapeHtml(customer.name)+"</p><p>"+escapeHtml(message)+"</p><p>เข้าสู่ระบบเพื่อดูรายละเอียดเพิ่มเติม</p>",ticket.id,"support_reply");
+    }
+    await audit(env,a,"ticket.reply","ticket",ticket.id,{});
+    return json({ok:true});
+  }
   if(path==="/api/tickets" && req.method==="POST") {
     const u=await requireUser(req,env),b=await req.json();
     const item=await createRecord(env,"ticket",{subject:String(b.subject||"").slice(0,150),message:String(b.message||"").slice(0,5000),orderId:b.orderId||null,priority:"normal",messages:[],customerName:u.name,customerEmail:u.email},u.id,"open");
@@ -353,7 +387,7 @@ async function handleApi(req,url,env,user) {
 
       if(category==="delivery" && parent?.kind==="order") {
         const order=await readRecord(env,"order",recordId);
-        order.data.deliveryFiles=(order.data.deliveryFiles||[]).concat(out.slice(-1));
+        order.data.deliveryFiles=(order.data.deliveryFiles||[]).concat(out);
         await env.DB.prepare("UPDATE records SET data=?,updated_at=? WHERE id=?").bind(JSON.stringify(order.data),now(),recordId).run();
         await notify(env,parent.owner_id,"มีไฟล์ส่งมอบในคำสั่งซื้อ","ร้านเพิ่มไฟล์สำหรับคำสั่งซื้อของคุณแล้ว","/orders");
       }
