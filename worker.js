@@ -493,9 +493,10 @@ async function handleApi(req,url,env,user) {
     const out=[];
     for(const file of files) {
       if(file.size>75*1024*1024) return fail(413);
-      const digest=await crypto.subtle.digest("SHA-256",await file.arrayBuffer());
-      const sha256=Array.from(new Uint8Array(digest)).map(b=>b.toString(16).padStart(2,"0")).join("");
+      let sha256=null;
       if(category==="slip") {
+        const digest=await crypto.subtle.digest("SHA-256",await file.arrayBuffer());
+        sha256=Array.from(new Uint8Array(digest)).map(b=>b.toString(16).padStart(2,"0")).join("");
         const duplicate=await env.DB.prepare("SELECT id,record_id FROM files WHERE category='slip' AND sha256=? LIMIT 1").bind(sha256).first();
         if(duplicate) {
           await audit(env,u,"slip.duplicate","file",duplicate.id,{attemptedOrderId:recordId});
