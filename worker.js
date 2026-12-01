@@ -350,8 +350,49 @@ async function handleApi(req,url,env,user) {
         await orderEmail(env,u,{...order,status:"awaiting_review"},"awaiting_review");
       }
     }
+
+      if(category==="delivery" && parent?.kind==="order") {
+        const order=await readRecord(env,"order",recordId);
+        order.data.deliveryFiles=(order.data.deliveryFiles||[]).concat(out.slice(-1));
+        await env.DB.prepare("UPDATE records SET data=?,updated_at=? WHERE id=?").bind(JSON.stringify(order.data),now(),recordId).run();
+        await notify(env,parent.owner_id,"มีไฟล์ส่งมอบในคำสั่งซื้อ","ร้านเพิ่มไฟล์สำหรับคำสั่งซื้อของคุณแล้ว","/orders");
+      }
     await audit(env,u,"files.upload",category,recordId||null,{count:out.length});
     return json({ok:true,files:out},201);
+  }
+
+  if(path==="/api/admin/orders" && req.method==="GET") {
+    await requireAdmin(req,env,"orders");
+    const r=await env.DB.prepare("SELECT id,kind,owner_id,status,sort_order,data,created_at,updated_at FROM records WHERE kind='order' ORDER BY created_at DESC LIMIT 500").all();
+    return json({ok:true,items:(r.results||[]).map(parseOrder)});
+  }
+  const workMatch=path.match(/^\/api\/admin\/orders\/([^/]+)\/work$/);
+  if(workMatch && req.method==="POST") {
+    const a=await requireAdmin(req,env,"orders"),b=await req.json(),order=await readRecord(env,"order",workMatch[1]);
+    if(!order) return fail(404);
+    const allowed=["start","game_done","email_pulled","delivery_done","request_info"];
+    if(!allowed.includes(b.action)) return fail(400);
+    const stamp=now();
+    order.data.operations=order.data.operations||{};
+    order.data.operations[b.action]={at:stamp,by:a.id,note:String(b.note||"").slice(0,500)};
+    if(b.action==="start") order.status="processing";
+    if(b.action==="request_info") order.status="waiting_info";
+    if(b.action==="delivery_done") order.status="completed";
+    order.data.history=(order.data.history||[]).concat([{status:order.status,at:stamp,by:a.id,action:b.action,note:String(b.note||"").slice(0,400)}]);
+    await env.DB.prepare("UPDATE records SET status=?,data=?,updated_at=? WHERE id=?").bind(order.status,JSON.stringify(order.data),stamp,order.id).run();
+    const customer=await env.DB.prepare("SELECT id,email,name,total_spend FROM users WHERE id=?").bind(order.owner_id).first();
+    if(customer) {
+      const title=b.action==="email_pulled"?"ดึงอีเมลเรียบร้อยแล้ว":b.action==="game_done"?"เติมเกมเรียบร้อยแล้ว":b.action==="delivery_done"?"ส่งมอบสินค้าเรียบร้อยแล้ว":b.action==="request_info"?"ต้องการข้อมูลเพิ่มเติม":"กำลังดำเนินการตามคำสั่งซื้อ";
+      await notify(env,customer.id,title,(order.data.orderNo||order.id)+" · "+title,"/orders");
+      if(["email_pulled","game_done","delivery_done"].includes(b.action)) {
+        const subject="ormorstore แจ้งสถานะคำสั่งซื้อ";
+        const html="<h2>"+escapeHtml(title)+"</h2><p>เรียนคุณ "+escapeHtml(customer.name)+"</p><p>"+escapeHtml(title)+" ตามคำสั่งซื้อของคุณเรียบร้อยแล้ว</p><p>เลขคำสั่งซื้อ: "+escapeHtml(order.data.orderNo||order.id)+"</p><p>เข้าสู่ระบบ ormorstore เพื่อตรวจสอบรายละเอียดเพิ่มเติม</p><p>ทีมงาน ormorstore</p>";
+        await sendMail(env,customer.email,subject,html,order.id,"order_work");
+      }
+      if(b.action==="delivery_done") await env.DB.prepare("UPDATE users SET total_spend=total_spend+?,updated_at=? WHERE id=?").bind(Number(order.data.total||0),stamp,customer.id).run();
+    }
+    await audit(env,a,"order.work."+b.action,"order",order.id,{note:b.note||""});
+    return json({ok:true,status:order.status});
   }
   if(path==="/api/admin/overview" && req.method==="GET") {
     const a=await requireAdmin(req,env,"dashboard");
@@ -434,8 +475,10 @@ async function handleApi(req,url,env,user) {
     if(b.status==="completed" && !["processing","waiting_info","paid"].includes(order.status)) return fail(409);
     order.data.history=(order.data.history||[]).concat([{status:b.status,at:now(),by:a.id,note:String(b.note||"").slice(0,400)}]);
     if(b.note) order.data.adminNote=String(b.note).slice(0,1000);
+    const previousStatus=order.status;
     await env.DB.prepare("UPDATE records SET status=?,data=?,updated_at=? WHERE id=?").bind(b.status,JSON.stringify(order.data),now(),order.id).run();
-    const customer=await env.DB.prepare("SELECT id,email,name FROM users WHERE id=?").bind(order.owner_id).first();
+    const customer=await env.DB.prepare("SELECT id,email,name,total_spend FROM users WHERE id=?").bind(order.owner_id).first();
+    if(customer && b.status==="completed" && previousStatus!=="completed") await env.DB.prepare("UPDATE users SET total_spend=total_spend+?,updated_at=? WHERE id=?").bind(Number(order.data.total||0),now(),customer.id).run();
     const label={paid:"ยืนยันการชำระเงินแล้ว",processing:"กำลังดำเนินการ",waiting_info:"ต้องการข้อมูลเพิ่มเติม",completed:"ดำเนินการสำเร็จ",payment_failed:"สลิปไม่ผ่านการตรวจสอบ",cancelled:"ยกเลิกคำสั่งซื้อ",refunded:"คืนเงินแล้ว",awaiting_review:"รอตรวจสอบสลิป"};
     if(customer){await notify(env,customer.id,"อัปเดตคำสั่งซื้อ",label[b.status]||b.status,"/orders");await orderEmail(env,{...customer},order,b.status);}
     await audit(env,a,"order.status","order",order.id,{from:order.status,to:b.status,note:b.note||""});
