@@ -304,7 +304,8 @@ async function handleApi(req,url,env,user) {
     const store=await setting(env,"store",{name:"ormorstore"});
     const payment=await setting(env,"payment",{});
     const contact=await setting(env,"contact",{});
-    return json({ok:true,user,products,announcements:sorted,coupons,faqs,store,payment:{configured:!!(payment.promptpayId&&payment.qrEnabled),promptpayId:payment.promptpayId||"",promptpayType:payment.promptpayType||"phone",recipientName:payment.recipientName||""},contact});
+    const policies=await setting(env,"policies",{terms:"",privacy:"",refund:""});
+    return json({ok:true,user,products,announcements:sorted,coupons,faqs,store,payment:{configured:!!(payment.promptpayId&&payment.qrEnabled),promptpayId:payment.promptpayId||"",promptpayType:payment.promptpayType||"phone",recipientName:payment.recipientName||""},contact,policies});
   }
   if(path==="/api/auth/logout" && req.method==="POST") return new Response(JSON.stringify({ok:true}),{status:200,headers:{"content-type":"application/json; charset=utf-8","set-cookie":clearCookie(COOKIE)}});
   if(path==="/api/profile" && req.method==="PATCH") {
