@@ -24,7 +24,7 @@ for (const route of [
   'path==="/api/bootstrap"',
   'path==="/api/orders"',
   'path==="/api/admin/orders"',
-  'path==="/api/admin/refunds/',
+  "refundStatus=path.match",
   'path==="/api/admin/notifications"',
   'path==="/api/me/coupons"',
   'path==="/api/refunds"',
